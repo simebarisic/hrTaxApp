@@ -1,5 +1,6 @@
 package hr.porezno.taxapp.service;
 
+import hr.porezno.taxapp.dto.CapitalIncomeYearDto;
 import hr.porezno.taxapp.dto.JoppdEntryDto;
 import hr.porezno.taxapp.dto.JoppdYearSummaryDto;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -62,12 +63,12 @@ public class JoppdPdfExportService {
     // Stupci koji se prikazuju desno poravnati (brojcane vrijednosti) - ostali (datum/broker/ticker/isin) ostaju lijevo.
     private static final Set<Integer> RIGHT_ALIGNED_COLUMNS = Set.of(4, 5, 6, 7);
 
-    public byte[] generate(List<JoppdYearSummaryDto> summaries) throws IOException {
+    public byte[] generate(List<JoppdYearSummaryDto> summaries, List<CapitalIncomeYearDto> capitalIncome) throws IOException {
         try (PDDocument document = new PDDocument()) {
             PDFont regular = loadFont(document, "/fonts/LiberationSans-Regular.ttf");
             PDFont bold = loadFont(document, "/fonts/LiberationSans-Bold.ttf");
 
-            if (summaries.isEmpty()) {
+            if (summaries.isEmpty() && capitalIncome.isEmpty()) {
                 PageCursor cursor = newPage(document);
                 cursor.stream.beginText();
                 cursor.stream.setFont(regular, 11);
@@ -79,6 +80,9 @@ public class JoppdPdfExportService {
 
             for (JoppdYearSummaryDto summary : summaries) {
                 renderYear(document, regular, bold, summary);
+            }
+            for (CapitalIncomeYearDto year : capitalIncome) {
+                renderCapitalIncome(document, regular, bold, year);
             }
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -125,9 +129,67 @@ public class JoppdPdfExportService {
         cursor.newLine(TOTALS_LEADING);
         cursor.text(bold, TOTALS_SIZE, "Porez (12%): " + money(summary.ukupanPorezEur()) + " EUR");
         cursor.newLine(GAP_BEFORE_NOTE);
-        cursor.text(regular, NOTE_SIZE, wrapText(summary.napomena(), 100));
+        drawWrapped(cursor, regular, NOTE_SIZE, summary.napomena());
 
         cursor.stream.close();
+    }
+
+    /** Dividende i kamate za jednu godinu - koristi iste stupce tablice, s drugim naslovima. */
+    private void renderCapitalIncome(PDDocument document, PDFont regular, PDFont bold, CapitalIncomeYearDto year) throws IOException {
+        PageCursor cursor = newPage(document);
+        cursor.text(bold, TITLE_SIZE, "Dividende i kamate - " + year.year() + ". godina");
+        cursor.newLine(TITLE_LEADING);
+        cursor.text(regular, SUBTITLE_SIZE, "Procjena: porez 12% na bruto dividendu, umanjen za porez placen u inozemstvu; kamate 12%.");
+        cursor.newLine(GAP_BEFORE_TABLE);
+
+        String[] headers = {"Datum", "Broker", "Ticker", "ISIN", "Neto", "Strani porez", "Bruto", "Za platiti"};
+        if (!year.dividends().isEmpty()) {
+            drawHeaderRow(cursor, bold, headers);
+            for (CapitalIncomeYearDto.DividendItem d : year.dividends()) {
+                if (cursor.y < MARGIN + 90) {
+                    cursor.stream.close();
+                    cursor = newPage(document);
+                    drawHeaderRow(cursor, bold, headers);
+                }
+                drawRow(cursor, regular, new String[]{
+                        d.date().format(DATE_FORMAT),
+                        d.broker() != null ? d.broker().name() : "-",
+                        nz(d.ticker()),
+                        nz(d.isin()),
+                        money(d.netEur()),
+                        d.withholdingKnown() ? money(d.withholdingEur()) : "nepoznat",
+                        money(d.grossEur()),
+                        money(d.dueEur())
+                });
+            }
+        }
+
+        if (cursor.y < MARGIN + 170) {
+            cursor.stream.close();
+            cursor = newPage(document);
+        }
+        cursor.newLine(GAP_AFTER_TABLE);
+        cursor.text(bold, TOTALS_SIZE, "Dividende bruto: " + money(year.dividendsGrossEur()) + " EUR, porez placen vani: "
+                + money(year.withholdingEur()) + " EUR (uracunava se " + money(year.foreignTaxCreditEur()) + " EUR)");
+        cursor.newLine(TOTALS_LEADING);
+        cursor.text(bold, TOTALS_SIZE, "Porez na dividende za platiti: " + money(year.dividendTaxDueEur()) + " EUR");
+        cursor.newLine(TOTALS_LEADING);
+        cursor.text(bold, TOTALS_SIZE, "Kamate: " + money(year.interestEur()) + " EUR, porez (12%): " + money(year.interestTaxDueEur()) + " EUR");
+        cursor.newLine(TOTALS_LEADING);
+        cursor.text(bold, TOTALS_SIZE, "Ukupno za platiti: " + money(year.totalTaxDueEur()) + " EUR");
+        for (String note : year.notes()) {
+            cursor.newLine(GAP_BEFORE_NOTE);
+            drawWrapped(cursor, regular, NOTE_SIZE, note);
+        }
+        cursor.stream.close();
+    }
+
+    private void drawHeaderRow(PageCursor cursor, PDFont bold, String[] headers) throws IOException {
+        for (int i = 0; i < headers.length; i++) {
+            drawCell(cursor, bold, 8, i, headers[i]);
+        }
+        cursor.y -= ROW_HEIGHT;
+        drawLine(cursor);
     }
 
     private void drawTableHeader(PageCursor cursor, PDFont bold) throws IOException {
@@ -169,8 +231,11 @@ public class JoppdPdfExportService {
 
     private void drawLine(PageCursor cursor) throws IOException {
         cursor.stream.setLineWidth(0.5f);
-        cursor.stream.moveTo(MARGIN, cursor.y + 4);
-        cursor.stream.lineTo(PAGE_WIDTH - MARGIN, cursor.y + 4);
+        // Poziva se nakon sto je cursor.y vec spusten za redak zaglavlja: linija ide
+        // tik ispod zaglavlja, iznad vrha slova sljedeceg retka.
+        float lineY = cursor.y + ROW_HEIGHT - 5;
+        cursor.stream.moveTo(MARGIN, lineY);
+        cursor.stream.lineTo(PAGE_WIDTH - MARGIN, lineY);
         cursor.stream.stroke();
     }
 
@@ -211,9 +276,27 @@ public class JoppdPdfExportService {
         return text.substring(0, Math.max(0, maxChars - 1)) + ".";
     }
 
-    private String wrapText(String text, int maxLineLength) {
-        if (text == null) return "";
-        return text.length() > maxLineLength ? text.substring(0, maxLineLength - 1) + "..." : text;
+    /** Ispisuje tekst prelomljen po rijecima na sirinu stranice (ranije se rezao s "..."). */
+    private void drawWrapped(PageCursor cursor, PDFont font, float size, String text) throws IOException {
+        if (text == null || text.isBlank()) return;
+        float maxWidth = PAGE_WIDTH - 2 * MARGIN;
+        StringBuilder line = new StringBuilder();
+        boolean first = true;
+        for (String word : text.split("\\s+")) {
+            String candidate = line.isEmpty() ? word : line + " " + word;
+            if (!line.isEmpty() && font.getStringWidth(candidate) / 1000f * size > maxWidth) {
+                if (!first) cursor.newLine(size * 1.4f);
+                cursor.text(font, size, line.toString());
+                first = false;
+                line = new StringBuilder(word);
+            } else {
+                line = new StringBuilder(candidate);
+            }
+        }
+        if (!line.isEmpty()) {
+            if (!first) cursor.newLine(size * 1.4f);
+            cursor.text(font, size, line.toString());
+        }
     }
 
     /** Prati trenutnu Y poziciju pisanja na stranici (PDPageContentStream ne prati to sam). */

@@ -11,8 +11,8 @@ import java.time.LocalDateTime;
 class OpenLot {
     final LocalDateTime buyDate;
     BigDecimal remainingQuantity;
-    /** Ukupan trosak (cijena + naknade) po jedinici, u EUR. */
-    final BigDecimal costPerUnitEur;
+    /** Ukupan trosak (cijena + naknade) po jedinici, u EUR. Mijenja se samo kod splita. */
+    BigDecimal costPerUnitEur;
 
     OpenLot(LocalDateTime buyDate, BigDecimal remainingQuantity, BigDecimal costPerUnitEur) {
         this.buyDate = buyDate;

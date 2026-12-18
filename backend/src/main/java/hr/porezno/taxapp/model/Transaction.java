@@ -14,9 +14,9 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 /**
- * Jedan red iz Trading212 CSV izvjestaja (Market buy / Market sell / Dividend...),
- * normaliziran u interni model neovisan o formatu izvora, i ujedno JPA entitet
- * za perzistenciju (tablica "transactions").
+ * Jedan red iz izvjestaja brokera (kupnja, prodaja, dividenda, kamata...) ili
+ * rucni unos (kupnja/prodaja, split), normaliziran u interni model neovisan o
+ * formatu izvora, i ujedno JPA entitet za perzistenciju (tablica "transactions").
  *
  * "externalId" je Trading212-ov interni ID transakcije (kolona "ID" u exportu,
  * npr. "EOF46809354484") - koristi se kao prirodni jedinstveni kljuc da ponovni
@@ -76,6 +76,21 @@ public class Transaction {
     @Column(name = "lot_group_key", length = 128)
     private String lotGroupKey;
 
+    /**
+     * Samo za DIVIDEND: porez placen u inozemstvu (porez po odbitku), u EUR. totalEur je NETO
+     * (ono sto je sjelo na racun), pa je bruto = totalEur + withholdingTaxEur. NULL znaci da izvor
+     * ne navodi porez po odbitku (npr. Revolut povijest transakcija), 0 da nije odbijen.
+     */
+    @Column(name = "withholding_tax_eur", precision = 24, scale = 4)
+    private BigDecimal withholdingTaxEur;
+
+    /** Samo za SPLIT: "splitNew za splitOld" (npr. 10 za 1) - kolicina se mnozi s splitNew/splitOld. */
+    @Column(name = "split_new", precision = 24, scale = 8)
+    private BigDecimal splitNew;
+
+    @Column(name = "split_old", precision = 24, scale = 8)
+    private BigDecimal splitOld;
+
     public Transaction() {
     }
 
@@ -95,6 +110,9 @@ public class Transaction {
         this.feesEur = b.feesEur;
         this.totalEur = b.totalEur;
         this.lotGroupKey = b.lotGroupKey;
+        this.withholdingTaxEur = b.withholdingTaxEur;
+        this.splitNew = b.splitNew;
+        this.splitOld = b.splitOld;
     }
 
     public static Builder builder() {
@@ -117,6 +135,9 @@ public class Transaction {
     public BigDecimal getFeesEur() { return feesEur; }
     public BigDecimal getTotalEur() { return totalEur; }
     public String getLotGroupKey() { return lotGroupKey; }
+    public BigDecimal getWithholdingTaxEur() { return withholdingTaxEur; }
+    public BigDecimal getSplitNew() { return splitNew; }
+    public BigDecimal getSplitOld() { return splitOld; }
 
     public void setId(Long v) { this.id = v; }
     public void setExternalId(String v) { this.externalId = v; }
@@ -134,6 +155,9 @@ public class Transaction {
     public void setFeesEur(BigDecimal v) { this.feesEur = v; }
     public void setTotalEur(BigDecimal v) { this.totalEur = v; }
     public void setLotGroupKey(String v) { this.lotGroupKey = v; }
+    public void setWithholdingTaxEur(BigDecimal v) { this.withholdingTaxEur = v; }
+    public void setSplitNew(BigDecimal v) { this.splitNew = v; }
+    public void setSplitOld(BigDecimal v) { this.splitOld = v; }
 
     public static class Builder {
         private String externalId;
@@ -151,6 +175,9 @@ public class Transaction {
         private BigDecimal feesEur;
         private BigDecimal totalEur;
         private String lotGroupKey;
+        private BigDecimal withholdingTaxEur;
+        private BigDecimal splitNew;
+        private BigDecimal splitOld;
 
         public Builder externalId(String v) { this.externalId = v; return this; }
         public Builder broker(BrokerType v) { this.broker = v; return this; }
@@ -167,6 +194,9 @@ public class Transaction {
         public Builder feesEur(BigDecimal v) { this.feesEur = v; return this; }
         public Builder totalEur(BigDecimal v) { this.totalEur = v; return this; }
         public Builder lotGroupKey(String v) { this.lotGroupKey = v; return this; }
+        public Builder withholdingTaxEur(BigDecimal v) { this.withholdingTaxEur = v; return this; }
+        public Builder splitNew(BigDecimal v) { this.splitNew = v; return this; }
+        public Builder splitOld(BigDecimal v) { this.splitOld = v; return this; }
 
         public Transaction build() { return new Transaction(this); }
     }

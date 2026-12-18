@@ -1,28 +1,14 @@
 import { useEffect, useState } from 'react'
-
-const EUR = new Intl.NumberFormat('hr-HR', { style: 'currency', currency: 'EUR' })
-const DATE = new Intl.DateTimeFormat('hr-HR', { day: '2-digit', month: '2-digit', year: 'numeric' })
-
-const BROKERS = [
-  { value: 'TRADING212', label: 'Trading212', accept: '.csv,.pdf', hint: 'CSV (Menu → History → Export) ili PDF izvod aktivnosti (eksperimentalno).' },
-  { value: 'REVOLUT', label: 'Revolut', accept: '.csv', hint: 'CSV: Trading → Statements → Tax Report, ili povijest transakcija (Account statement) od prve kupnje.' },
-  { value: 'STRIKE', label: 'Strike (Bitcoin)', accept: '.csv', hint: 'CSV export transakcija iz Strikea. Prijenosi na/s cold walleta NISU porezni događaj i preskaču se. Ako nešto ne prođe, vidi Karantenu ili koristi ručni unos ispod.' },
-  { value: 'IBKR', label: 'Interactive Brokers', accept: '.csv', hint: 'CSV iz Flex Query (Reports → Flex Queries → Trades). Neverificirano na stvarnim podacima.' },
-]
-
-function fmtEur(v) {
-  if (v === null || v === undefined) return '-'
-  return EUR.format(Number(v))
-}
-
-function fmtDate(v) {
-  if (!v) return '-'
-  return DATE.format(new Date(v))
-}
+import { api, BROKERS, BROKER_LABEL, fmtDate, fmtEur, fmtQty, postJson, TYPE_LABEL } from './format.js'
+import UploadsCard from './components/UploadsCard.jsx'
+import CapitalIncomeCard from './components/CapitalIncomeCard.jsx'
+import PositionsCard from './components/PositionsCard.jsx'
+import SplitForm from './components/SplitForm.jsx'
 
 export default function App() {
   const [file, setFile] = useState(null)
   const [broker, setBroker] = useState('TRADING212')
+  const [uploadBroker, setUploadBroker] = useState(null)
   const [loading, setLoading] = useState(false)
   const [initialLoading, setInitialLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -31,6 +17,7 @@ export default function App() {
   const [brokerFilter, setBrokerFilter] = useState('ALL')
   const [manual, setManual] = useState({ broker: 'STRIKE', type: 'SELL', dateTime: '', ticker: 'BTC', quantity: '', totalEur: '' })
   const [showManual, setShowManual] = useState(false)
+  const [splitPrefill, setSplitPrefill] = useState(null)
 
   // Pri otvaranju aplikacije odmah ucitaj zadnje stanje iz baze (ako postoji),
   // bez potrebe za novim uploadom.
@@ -38,7 +25,7 @@ export default function App() {
     fetch('/api/reports/summary')
       .then(res => res.ok ? res.json() : null)
       .then(data => {
-        if (data && data.totalStoredCount > 0) {
+        if (data && (data.totalStoredCount > 0 || data.uploads?.length > 0)) {
           setResult(data)
         }
       })
@@ -46,30 +33,26 @@ export default function App() {
       .finally(() => setInitialLoading(false))
   }, [])
 
+  function applyResult(data) {
+    setResult(data)
+    setError(null)
+  }
+
   async function handleUpload(e) {
     e.preventDefault()
     if (!file) return
     setLoading(true)
     setError(null)
-    setResult(null)
 
     const formData = new FormData()
     formData.append('file', file)
     formData.append('broker', broker)
 
     try {
-      const res = await fetch('/api/reports/upload', {
-        method: 'POST',
-        body: formData
-      })
-      const data = await res.json()
-      if (!res.ok) {
-        setError(data.error || 'Greška prilikom obrade datoteke.')
-      } else {
-        setResult(data)
-      }
+      applyResult(await api('/api/reports/upload', { method: 'POST', body: formData }))
+      setUploadBroker(broker)
     } catch (err) {
-      setError('Ne mogu se spojiti na backend (je li Spring Boot pokrenut na :8080?): ' + err.message)
+      setError(err.message)
     } finally {
       setLoading(false)
     }
@@ -77,47 +60,29 @@ export default function App() {
 
   async function handleManual(e) {
     e.preventDefault()
-    setError(null)
     try {
-      const res = await fetch('/api/reports/transactions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          broker: manual.broker,
-          type: manual.type,
-          dateTime: manual.dateTime,
-          ticker: manual.ticker,
-          quantity: manual.quantity,
-          totalEur: manual.totalEur
-        })
-      })
-      const data = await res.json()
-      if (!res.ok) {
-        setError(data.error || 'Neispravan unos (provjeri sva polja).')
-      } else {
-        setResult(data)
-        setManual({ ...manual, quantity: '', totalEur: '' })
-      }
+      applyResult(await postJson('/api/reports/transactions', manual))
+      setManual({ ...manual, quantity: '', totalEur: '' })
     } catch (err) {
-      setError('Ne mogu se spojiti na backend: ' + err.message)
+      setError(err.message)
     }
   }
 
-  async function handleDelete(id) {
-    if (!window.confirm('Obrisati ovu transakciju?')) return
+  async function handleDelete(t) {
+    const what = t.type === 'SPLIT' ? 'ovaj ručno uneseni split' : 'ovu ručno unesenu transakciju'
+    if (!window.confirm('Obrisati ' + what + '?')) return
     try {
-      const res = await fetch('/api/reports/transactions/' + id, { method: 'DELETE' })
-      if (res.ok) setResult(await res.json())
-      else setError('Brisanje nije uspjelo.')
+      applyResult(await api('/api/reports/transactions/' + t.id, { method: 'DELETE' }))
     } catch (err) {
-      setError('Ne mogu se spojiti na backend: ' + err.message)
+      setError(err.message)
     }
   }
 
   async function handleDeleteAll() {
     const n = result?.totalStoredCount ?? 0
-    if (!window.confirm('Obrisati SVE spremljene transakcije (' + n + ', svi brokeri)? Ovo se ne može poništiti. ' +
-        'Preporuka: prvo napravi backup (scripts/backup-db.sh).')) return
+    if (!window.confirm('Obrisati SVE spremljene transakcije (' + n + ', svi brokeri) i povijest uploadova? '
+        + 'Ovo se ne može poništiti. Za brisanje samo jednog exporta koristi „Poništi“ u povijesti uploadova. '
+        + 'Preporuka: prvo napravi backup (scripts/backup-db.sh).')) return
     setError(null)
     try {
       const res = await fetch('/api/reports/transactions', { method: 'DELETE' })
@@ -132,10 +97,14 @@ export default function App() {
     }
   }
 
-  const presentBrokers = result ? [...new Set(result.transactions.map(t => t.broker))] : []
-  const filteredTransactions = result
-    ? (brokerFilter === 'ALL' ? result.transactions : result.transactions.filter(t => t.broker === brokerFilter))
-    : []
+  function prefillSplit(action) {
+    setSplitPrefill({ broker: uploadBroker ?? broker, ...action })
+    setTimeout(() => document.getElementById('split-form')?.scrollIntoView({ behavior: 'smooth' }), 0)
+  }
+
+  const transactions = result?.transactions ?? []
+  const presentBrokers = [...new Set(transactions.map(t => t.broker))]
+  const filteredTransactions = brokerFilter === 'ALL' ? transactions : transactions.filter(t => t.broker === brokerFilter)
 
   return (
     <div className="page">
@@ -143,7 +112,8 @@ export default function App() {
         <h1>Porez na kapitalnu dobit</h1>
         <p className="subtitle">
           Uploadaj export brokera (Trading212, Revolut, IBKR) ili Strike (Bitcoin) i dobij FIFO obračun,
-          poreznu obvezu (12%, izuzeće nakon 2 godine) i pripremljene podatke za JOPPD.
+          poreznu obvezu (12 %, izuzeće nakon 2 godine), dividende i kamate, otvorene pozicije
+          i pripremljene podatke za JOPPD.
         </p>
       </header>
 
@@ -171,15 +141,14 @@ export default function App() {
         <p className="hint">
           Napomena: aplikacija ne šalje ništa u ePoreznu automatski — samo priprema brojke
           za JOPPD koje sam prepisuješ ili predaješ knjigovođi/poreznom savjetniku. Podaci
-          se trajno spremaju, pa sljedeći put ne moraš uploadati cijelu povijest — samo
-          dodaj export s novijim transakcijama.
+          se trajno spremaju, a redoslijed uploada nije bitan — obračun se svaki put radi
+          iznova nad cijelom poviješću. Isti export smiješ uploadati više puta (duplikati se preskaču).
         </p>
       </section>
 
-
       <section className="card">
-        <h3 style={{ cursor: 'pointer' }} onClick={() => setShowManual(v => !v)}>
-          {showManual ? '▼' : '▶'} Ručni unos kupnje/prodaje (npr. Bitcoin izvan Strikea)
+        <h3 className="toggle" onClick={() => setShowManual(v => !v)}>
+          {showManual ? '▼' : '▶'} Ručni unos kupnje/prodaje (npr. Bitcoin izvan Strikea ili papir prenesen od drugog brokera)
         </h3>
         {showManual && (
           <form onSubmit={handleManual} className="manual-form">
@@ -209,6 +178,8 @@ export default function App() {
         )}
       </section>
 
+      <SplitForm transactions={transactions} prefill={splitPrefill} onResult={applyResult} onError={setError} />
+
       {initialLoading && <p className="hint">Učitavam spremljeno stanje…</p>}
 
       {error && <div className="card error">{error}</div>}
@@ -237,18 +208,26 @@ export default function App() {
               <p className="hint">
                 Ovi redci iz zadnjeg uploada izgledaju kao transakcije, ali parser ih nije
                 uspio razumjeti — nisu uključeni u obračun. Provjeri ih ručno; ako je riječ o
-                stvarnoj kupnji/prodaji, porezna osnovica trenutno je nepotpuna.
+                stvarnoj kupnji/prodaji, porezna osnovica trenutno je nepotpuna. Split unesi
+                gumbom „Unesi split“ (omjer pročitaj kod brokera).
               </p>
               <table className="data-table">
                 <thead>
-                  <tr><th>Redak #</th><th>Sadržaj</th><th>Razlog</th></tr>
+                  <tr><th>Redak #</th><th>Sadržaj</th><th>Razlog</th><th></th></tr>
                 </thead>
                 <tbody>
                   {result.skippedRows.map((s, i) => (
                     <tr key={i}>
                       <td>{s.rowIndex}</td>
-                      <td>{s.rawContent}</td>
+                      <td className="raw">{s.rawContent}</td>
                       <td>{s.reason}</td>
+                      <td>
+                        {s.corporateAction && (
+                          <button type="button" className="small" onClick={() => prefillSplit(s.corporateAction)}>
+                            Unesi split
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -256,13 +235,16 @@ export default function App() {
             </section>
           )}
 
+          <UploadsCard coverage={result.coverage} uploads={result.uploads} onResult={applyResult} onError={setError} />
+
           <section className="card">
             <h2>Porezni sažetak po godinama — ukupno (za JOPPD)</h2>
             <p className="hint">
               Ovo je stvarna porezna obveza: zbroj svih dobitaka/gubitaka po godini PREKO svih
               brokera zajedno — Porezna uprava ne razlikuje kod kojeg je brokera dobitak nastao.
+              Gubitak se ne prenosi u iduću godinu.
             </p>
-            {result.taxYearSummaries.length === 0 && <p>Nema realiziranih prodaja u učitanoj datoteci.</p>}
+            {result.taxYearSummaries.length === 0 && <p>Nema realiziranih prodaja.</p>}
             <div className="year-grid">
               {result.taxYearSummaries.map((y) => (
                 <div className="year-box" key={y.year}>
@@ -292,7 +274,7 @@ export default function App() {
               </p>
               {Object.entries(result.taxYearSummariesByBroker).map(([brokerName, summaries]) => (
                 <div key={brokerName} className="broker-breakdown-box">
-                  <h4>{brokerName}</h4>
+                  <h4>{BROKER_LABEL[brokerName] ?? brokerName}</h4>
                   <div className="year-grid">
                     {summaries.map((y) => (
                       <div className="year-box" key={y.year}>
@@ -311,6 +293,10 @@ export default function App() {
             </section>
           )}
 
+          <CapitalIncomeCard years={result.capitalIncome} />
+
+          <PositionsCard positions={result.openPositions} />
+
           <section className="card">
             <div className="transactions-header">
               <h2>Priprema za JOPPD</h2>
@@ -319,6 +305,7 @@ export default function App() {
                 <a className="chip" href="/api/reports/export/pdf">⬇ PDF</a>
               </div>
             </div>
+            <p className="hint">Excel i PDF sadrže i dividende i kamate (zaseban list/stranica).</p>
             {result.joppdSummaries.map((j) => (
               <div key={j.year} className="joppd-box">
                 <h3>{j.year}. (okvirni rok: {fmtDate(j.rokPlacanja)})</h3>
@@ -371,7 +358,7 @@ export default function App() {
                       key={b}
                       className={brokerFilter === b ? 'chip active' : 'chip'}
                       onClick={() => setBrokerFilter(b)}
-                    >{b}</button>
+                    >{BROKER_LABEL[b] ?? b}</button>
                   ))}
                 </div>
               )}
@@ -379,21 +366,25 @@ export default function App() {
             {showTransactions && (
               <table className="data-table">
                 <thead>
-                  <tr><th>Datum</th><th>Broker</th><th>Tip</th><th>Ticker</th><th>Kol.</th><th>Cijena</th><th>Ukupno (EUR)</th><th></th></tr>
+                  <tr><th>Datum</th><th>Broker</th><th>Tip</th><th>Ticker</th><th className="num">Kol.</th><th>Cijena</th><th className="num">Ukupno (EUR)</th><th></th></tr>
                 </thead>
                 <tbody>
-                  {filteredTransactions.map((t, i) => (
-                    <tr key={i}>
+                  {filteredTransactions.map((t) => (
+                    <tr key={t.id}>
                       <td>{fmtDate(t.dateTime)}</td>
-                      <td>{t.broker}</td>
-                      <td>{t.type}</td>
-                      <td>{t.ticker}</td>
-                      <td>{t.quantity}</td>
-                      <td>{t.pricePerShare} {t.currency}</td>
-                      <td>{fmtEur(t.totalEur)}</td>
+                      <td>{BROKER_LABEL[t.broker] ?? t.broker}</td>
+                      <td>{TYPE_LABEL[t.type] ?? t.type}</td>
+                      <td title={t.isin || ''}>{t.ticker || t.isin || t.name}</td>
+                      <td className="num">
+                        {t.type === 'SPLIT' ? `${fmtQty(t.splitNew)} : ${fmtQty(t.splitOld)}` : fmtQty(t.quantity)}
+                      </td>
+                      <td>{t.pricePerShare ? `${t.pricePerShare} ${t.currency}` : ''}</td>
+                      <td className="num" title={t.withholdingTaxEur != null ? `Porez po odbitku: ${fmtEur(t.withholdingTaxEur)}` : ''}>
+                        {t.type === 'SPLIT' ? '' : fmtEur(t.totalEur)}
+                      </td>
                       <td>
                         {t.externalId?.startsWith('MANUAL:') && (
-                          <button type="button" onClick={() => handleDelete(t.id)} title="Obriši ručni unos">✕</button>
+                          <button type="button" className="small danger-outline" onClick={() => handleDelete(t)} title="Obriši ručni unos">✕</button>
                         )}
                       </td>
                     </tr>

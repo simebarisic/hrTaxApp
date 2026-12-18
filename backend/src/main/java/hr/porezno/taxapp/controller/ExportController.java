@@ -1,6 +1,5 @@
 package hr.porezno.taxapp.controller;
 
-import hr.porezno.taxapp.dto.JoppdYearSummaryDto;
 import hr.porezno.taxapp.service.JoppdPdfExportService;
 import hr.porezno.taxapp.service.JoppdXlsxExportService;
 import hr.porezno.taxapp.service.TaxReportService;
@@ -14,7 +13,6 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
 import java.time.LocalDate;
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -41,8 +39,8 @@ public class ExportController {
     @GetMapping("/xlsx")
     public ResponseEntity<?> exportXlsx() {
         try {
-            List<JoppdYearSummaryDto> summaries = computeJoppdSummaries();
-            byte[] bytes = xlsxExportService.generate(summaries);
+            TaxReportService.Report report = taxReportService.buildFromFullHistory();
+            byte[] bytes = xlsxExportService.generate(report.joppdSummaries(), report.capitalIncome());
             return fileResponse(bytes,
                     MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
                     fileName("xlsx"));
@@ -54,16 +52,12 @@ public class ExportController {
     @GetMapping("/pdf")
     public ResponseEntity<?> exportPdf() {
         try {
-            List<JoppdYearSummaryDto> summaries = computeJoppdSummaries();
-            byte[] bytes = pdfExportService.generate(summaries);
+            TaxReportService.Report report = taxReportService.buildFromFullHistory();
+            byte[] bytes = pdfExportService.generate(report.joppdSummaries(), report.capitalIncome());
             return fileResponse(bytes, MediaType.APPLICATION_PDF, fileName("pdf"));
         } catch (IOException e) {
             return ResponseEntity.internalServerError().body(Map.of("error", "Greska pri generiranju PDF datoteke: " + e.getMessage()));
         }
-    }
-
-    private List<JoppdYearSummaryDto> computeJoppdSummaries() {
-        return taxReportService.buildFromFullHistory().joppdSummaries();
     }
 
     private ResponseEntity<byte[]> fileResponse(byte[] bytes, MediaType contentType, String filename) {

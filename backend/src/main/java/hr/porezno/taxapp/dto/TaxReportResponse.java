@@ -19,5 +19,9 @@ public record TaxReportResponse(
         Map<BrokerType, List<TaxYearSummary>> taxYearSummariesByBroker,
         List<JoppdYearSummaryDto> joppdSummaries,
         List<String> warnings,
-        List<ParseResult.SkippedRow> skippedRows
+        List<ParseResult.SkippedRow> skippedRows,
+        List<UploadBatchDto> uploads,
+        List<BrokerCoverageDto> coverage,
+        List<OpenPositionDto> openPositions,
+        List<CapitalIncomeYearDto> capitalIncome
 ) {}

@@ -1,5 +1,7 @@
 package hr.porezno.taxapp.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -22,6 +24,9 @@ public class MatchedLot {
     private BigDecimal costBasisEur;
     private BigDecimal proceedsEur;
     private BigDecimal gainLossEur;
+    /** externalId prodaje iz koje je lot nastao - interno (npr. za simulaciju prodaje), ne ide u JSON. */
+    @JsonIgnore
+    private String sellExternalId;
 
     public MatchedLot() {
     }
@@ -36,6 +41,7 @@ public class MatchedLot {
         this.costBasisEur = b.costBasisEur;
         this.proceedsEur = b.proceedsEur;
         this.gainLossEur = b.gainLossEur;
+        this.sellExternalId = b.sellExternalId;
     }
 
     public static Builder builder() {
@@ -48,8 +54,16 @@ public class MatchedLot {
      */
     public boolean isExemptOverTwoYears() {
         if (buyDate == null || sellDate == null) return false;
-        LocalDate twoYearsAfterBuy = buyDate.toLocalDate().plusYears(2);
-        return sellDate.toLocalDate().isAfter(twoYearsAfterBuy);
+        return !sellDate.toLocalDate().isBefore(exemptFrom(buyDate));
+    }
+
+    /**
+     * Prvi dan na koji je prodaja kupnje od buyDate neoporeziva: prodaja mora biti NAKON isteka 2 godine
+     * od stjecanja, tj. najranije dan nakon datuma "kupnja + 2 godine". Isto pravilo koristi i pregled
+     * otvorenih pozicija, da prikaz i obracun nikad ne odstupaju.
+     */
+    public static LocalDate exemptFrom(LocalDateTime buyDate) {
+        return buyDate.toLocalDate().plusYears(2).plusDays(1);
     }
 
     public String getIsin() { return isin; }
@@ -61,6 +75,8 @@ public class MatchedLot {
     public BigDecimal getCostBasisEur() { return costBasisEur; }
     public BigDecimal getProceedsEur() { return proceedsEur; }
     public BigDecimal getGainLossEur() { return gainLossEur; }
+    @JsonIgnore
+    public String getSellExternalId() { return sellExternalId; }
 
     public void setIsin(String v) { this.isin = v; }
     public void setTicker(String v) { this.ticker = v; }
@@ -82,6 +98,7 @@ public class MatchedLot {
         private BigDecimal costBasisEur;
         private BigDecimal proceedsEur;
         private BigDecimal gainLossEur;
+        private String sellExternalId;
 
         public Builder isin(String v) { this.isin = v; return this; }
         public Builder ticker(String v) { this.ticker = v; return this; }
@@ -92,6 +109,7 @@ public class MatchedLot {
         public Builder costBasisEur(BigDecimal v) { this.costBasisEur = v; return this; }
         public Builder proceedsEur(BigDecimal v) { this.proceedsEur = v; return this; }
         public Builder gainLossEur(BigDecimal v) { this.gainLossEur = v; return this; }
+        public Builder sellExternalId(String v) { this.sellExternalId = v; return this; }
 
         public MatchedLot build() { return new MatchedLot(this); }
     }

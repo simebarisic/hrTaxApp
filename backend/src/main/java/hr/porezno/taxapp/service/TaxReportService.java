@@ -1,6 +1,10 @@
 package hr.porezno.taxapp.service;
 
+import hr.porezno.taxapp.dto.BrokerCoverageDto;
+import hr.porezno.taxapp.dto.CapitalIncomeYearDto;
 import hr.porezno.taxapp.dto.JoppdYearSummaryDto;
+import hr.porezno.taxapp.dto.OpenPositionDto;
+import hr.porezno.taxapp.dto.UploadBatchDto;
 import hr.porezno.taxapp.model.BrokerType;
 import hr.porezno.taxapp.model.MatchedLot;
 import hr.porezno.taxapp.model.TaxYearSummary;
@@ -8,6 +12,8 @@ import hr.porezno.taxapp.model.Transaction;
 import hr.porezno.taxapp.repository.TransactionRepository;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -17,11 +23,14 @@ import java.util.stream.Collectors;
 
 /**
  * Jedino mjesto na kojem se cijela povijest iz baze pretvara u porezni
- * izvjestaj (FIFO -> porez -> JOPPD + upozorenja). Koriste ga i
- * ReportController i ExportController, da se pipeline ne dupicira.
+ * izvjestaj (FIFO -> porez -> JOPPD, dividende/kamate, otvorene pozicije,
+ * pokrivenost uploadova + upozorenja). Koriste ga i ReportController i
+ * ExportController, da se pipeline ne duplicira.
  */
 @Service
 public class TaxReportService {
+
+    static final ZoneId ZAGREB = ZoneId.of("Europe/Zagreb");
 
     public record Report(
             List<Transaction> transactions,
@@ -29,22 +38,45 @@ public class TaxReportService {
             List<TaxYearSummary> taxYearSummaries,
             Map<BrokerType, List<TaxYearSummary>> taxYearSummariesByBroker,
             List<JoppdYearSummaryDto> joppdSummaries,
-            List<String> warnings
+            List<String> warnings,
+            List<UploadBatchDto> uploads,
+            List<BrokerCoverageDto> coverage,
+            List<OpenPositionDto> openPositions,
+            List<CapitalIncomeYearDto> capitalIncome
     ) {}
 
     private final TransactionRepository transactionRepository;
     private final FifoMatchingService fifoMatchingService;
     private final TaxCalculationService taxCalculationService;
     private final JoppdExportService joppdExportService;
+    private final UploadService uploadService;
+    private final CoverageService coverageService;
+    private final PortfolioService portfolioService;
+    private final CapitalIncomeService capitalIncomeService;
+    private final RevolutOverlapDetector revolutOverlapDetector;
 
     public TaxReportService(TransactionRepository transactionRepository,
                             FifoMatchingService fifoMatchingService,
                             TaxCalculationService taxCalculationService,
-                            JoppdExportService joppdExportService) {
+                            JoppdExportService joppdExportService,
+                            UploadService uploadService,
+                            CoverageService coverageService,
+                            PortfolioService portfolioService,
+                            CapitalIncomeService capitalIncomeService,
+                            RevolutOverlapDetector revolutOverlapDetector) {
         this.transactionRepository = transactionRepository;
         this.fifoMatchingService = fifoMatchingService;
         this.taxCalculationService = taxCalculationService;
         this.joppdExportService = joppdExportService;
+        this.uploadService = uploadService;
+        this.coverageService = coverageService;
+        this.portfolioService = portfolioService;
+        this.capitalIncomeService = capitalIncomeService;
+        this.revolutOverlapDetector = revolutOverlapDetector;
+    }
+
+    public static LocalDate today() {
+        return LocalDate.now(ZAGREB);
     }
 
     public Report buildFromFullHistory() {
@@ -55,18 +87,36 @@ public class TaxReportService {
         var byBroker = taxCalculationService.calculateByBroker(match.lots());
         List<JoppdYearSummaryDto> joppd = joppdExportService.buildSummaries(summaries);
 
-        return new Report(all, match.lots(), summaries, byBroker, joppd, buildWarnings(all, match.shortfalls()));
+        List<UploadBatchDto> uploads = uploadService.listUploads();
+        List<BrokerCoverageDto> coverage = coverageService.build(uploads);
+        List<OpenPositionDto> positions = portfolioService.build(match.openPositions(), all, today());
+        List<CapitalIncomeYearDto> capitalIncome = capitalIncomeService.calculate(all);
+
+        return new Report(all, match.lots(), summaries, byBroker, joppd,
+                buildWarnings(all, match.shortfalls(), coverage),
+                uploads, coverage, positions, capitalIncome);
     }
 
-    List<String> buildWarnings(List<Transaction> transactions, List<FifoMatchingService.Shortfall> shortfalls) {
+    List<String> buildWarnings(List<Transaction> transactions, List<FifoMatchingService.Shortfall> shortfalls,
+                               List<BrokerCoverageDto> coverage) {
         List<String> warnings = new ArrayList<>();
 
         for (FifoMatchingService.Shortfall s : shortfalls) {
             String where = "CRYPTO".equals(s.pool()) ? "kripto portfelju" : "kod brokera " + s.pool();
+            BrokerCoverageDto brokerCoverage = coverage.stream()
+                    .filter(c -> String.valueOf(c.broker()).equals(s.pool()))
+                    .findFirst().orElse(null);
             warnings.add("Prodaja " + s.instrument() + " (" + s.sellDate().toLocalDate() + "): za " + s.quantity()
-                    + " jedinica nema evidentirane kupnje " + where + ". Razlog je vjerojatno nepotpuna povijest "
-                    + "(uploadaj export od pocetka) ili transfer imovine izmedju brokera/wallet-a. Ta kolicina NIJE "
-                    + "ukljucena u obracun pa je porezna osnovica nepotpuna.");
+                    + " jedinica nema evidentirane kupnje " + where + ". Ta kolicina NIJE ukljucena u obracun pa je "
+                    + "porezna osnovica nepotpuna." + coverageService.shortfallHint(brokerCoverage, s.sellDate().toLocalDate())
+                    + " Ako je papir prenesen od drugog brokera, unesi kupnju rucno.");
+        }
+
+        List<RevolutOverlapDetector.Overlap> overlaps = revolutOverlapDetector.find(transactions, transactions);
+        if (!overlaps.isEmpty()) {
+            warnings.add("Revolut: iste prodaje/dividende su ucitane i iz Tax Reporta i iz povijesti transakcija ("
+                    + RevolutOverlapDetector.summarize(overlaps) + ") - broje se DVAPUT. Ponisti jedan od tih uploadova "
+                    + "u povijesti uploadova.");
         }
 
         // exchangeRateToEur == ZERO je sentinel starijih uploada kad HNB konverzija nije uspjela

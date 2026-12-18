@@ -1,9 +1,20 @@
 # Porez na kapitalnu dobit — Trading212 → JOPPD priprema
 
-Spring Boot + React aplikacija koja iz Trading212 CSV exporta izračuna
-hrvatski porez na kapitalnu dobit (12%, izuzeće nakon 2 godine, FIFO
-metoda, prijeboj dobitaka/gubitaka unutar godine) i priprema podatke
-za JOPPD obrazac.
+Spring Boot + React aplikacija koja iz exporta brokera (Trading212, Revolut,
+IBKR, Strike) izračuna hrvatski porez na kapitalnu dobit (12%, izuzeće nakon
+2 godine, FIFO metoda, prijeboj dobitaka/gubitaka unutar godine) i priprema
+podatke za JOPPD obrazac. Uz to:
+
+- **dividende i kamate** — procjena poreza na dohodak od kapitala (12%, strani
+  porez po odbitku se uračunava najviše do hrvatskog),
+- **otvorene pozicije** — što bi trebalo biti na računu, s datumom od kojeg je
+  koji komad neoporeziv (pravilo 2 godine), i **simulator prodaje** („koliko
+  poreza ako sad prodam X?“),
+- **pokrivenost i povijest uploadova** — koja su razdoblja učitana, praznine,
+  i poništavanje jednog uploada,
+- **zaštita od duplog Revoluta** — Tax Report i povijest transakcija za isto
+  razdoblje se ne mogu oba učitati,
+- **ručni unos splita** — za korporativne akcije koje parseri ne obrađuju.
 
 **Ovo NIJE porezni savjet niti službeni alat Porezne uprave.** Prije
 podnošenja obrasca, provjeri brojke sa svojim knjigovođom/poreznim
@@ -72,6 +83,10 @@ imaju drugačiji porezni tretman u RH, nisu "financijska imovina" iz
   Format je multi-sekcijski (odvojen praznim retkom) — "Income from Sells" (već uparени
   BUY/SELL lotovi s datumom stjecanja/prodaje) i "Other income & fees" (dividende).
   Nepoznate sekcije (npr. kamate, custody fee) se trenutno tiho preskaču.
+  Alternativno, **povijest transakcija** (Account statement CSV) — tada FIFO radi
+  aplikacija. **Za isto razdoblje koristi samo jedan od ta dva formata**: oba
+  opisuju iste prodaje, pa upload koji se preklapa (ista prodaja/dividenda istog
+  tickera, ±1 dan, u drugom formatu) aplikacija odbija s popisom preklapanja.
 - **IBKR CSV**: Client Portal → Performance & Reports → Flex Queries → napravi
   "Trades" Flex Query s poljima Symbol, ISIN, TradeDate, Buy/Sell, Quantity,
   TradePrice, CurrencyPrimary, IBCommission, AssetCategory, TradeID → export CSV.
@@ -182,19 +197,27 @@ backend (vidi `vite.config.js`).
 
 ## Kako radi obračun
 
-1. **Parsiranje** (`Trading212CsvParser`) — čita CSV po nazivu kolone
-   (Action, Time (UTC), ISIN, Ticker, No. of shares, Price / share, Total,
-   ID...), mapira retke u `Transaction` objekte, filtrira samo BUY/SELL/DIVIDEND.
-2. **Perzistencija** (`TransactionRepository`, Postgres) — nove transakcije
-   se spremaju, deduplicirane po Trading212 internom ID-u (kolona `ID`) tako
-   da ponovni upload istog ili preklapajućeg exporta ne stvara duplikate.
-   Obračun se uvijek radi nad CIJELOM poviješću iz baze, ne samo nad zadnjim
-   uploadom — dovoljno je s vremena na vrijeme dodati export s novijim
-   transakcijama.
-3. **FIFO uparivanje** (`FifoMatchingService`) — po BROKERU + ISIN-u (nikad
-   preko granice brokera — vidi test `fifoNikadNeUparujePrekoRazlicitihBrokera`),
-   prodaje se uparuju s najstarijim još neprodanim kupnjama, uz podršku za
-   djelomične prodaje.
+1. **Parsiranje** (`Trading212CsvParser`, `RevolutCsvParser`, ...) — čita CSV po
+   nazivu kolone, mapira retke u `Transaction` objekte tipa BUY / SELL / DIVIDEND /
+   INTEREST. Kod dividendi se sprema i porez po odbitku (`withholding_tax_eur`,
+   Trading212 2026+ export i Revolut Tax Report), kod Trading212 „Interest on cash“
+   redci su kamate. Parser bilježi i razdoblje koje datoteka pokriva (svi datirani
+   redci, ne samo transakcije).
+2. **Perzistencija** (`UploadService`, Postgres) — nove transakcije se spremaju,
+   deduplicirane po `externalId` (brokerov ID ili stabilan složeni ključ), tako da
+   ponovni upload istog ili preklapajućeg exporta ne stvara duplikate (a postojećim
+   dividendama se dopuni porez po odbitku ako ga ranije nije bilo). Svaki upload se
+   bilježi u tablici `uploads` (datoteka, razdoblje, broj redaka) i povezuje sa
+   svojim transakcijama (`upload_transactions`, M:N — ista transakcija može biti u
+   više exporta). Obračun se uvijek radi nad CIJELOM poviješću iz baze, pa
+   **redoslijed uploada nije bitan**.
+3. **FIFO uparivanje** (`FifoMatchingService`) — po BROKERU + ISIN-u (ticker ako
+   ISIN-a nema; nikad preko granice brokera — vidi test
+   `fifoNikadNeUparujePrekoRazlicitihBrokera`), prodaje se uparuju s najstarijim
+   još neprodanim kupnjama, uz podršku za djelomične prodaje. Ručno uneseni
+   **split** (tip SPLIT, omjer novih:starih) množi količinu svih još otvorenih
+   kupnji tog papira i dijeli cijenu po komadu — ukupna nabavna vrijednost i datum
+   stjecanja ostaju isti. Što ostane neprodano su **otvorene pozicije**.
 4. **Porezni izračun** (`TaxCalculationService`) — svaki uparen par
    (lot) provjerava se je li vlasništvo trajalo > 2 godine (izuzeto od
    poreza). Preostali (oporezivi) dobici/gubici se netiraju unutar iste
@@ -205,6 +228,46 @@ backend (vidi `vite.config.js`).
 5. **JOPPD priprema** (`JoppdExportService`) — slaže pregledni popis
    oporezivih transakcija po godini s ukupnom osnovicom i porezom, kao
    pomoć pri ručnom popunjavanju JOPPD obrasca.
+6. **Dividende i kamate** (`CapitalIncomeService`) — po godini: bruto dividenda =
+   primljeno + porez po odbitku; hrvatski porez 12% na bruto, umanjen za strani
+   porez najviše do iznosa hrvatskog; kamate 12%. Odvojeno od kapitalne dobiti
+   (nema izuzeća nakon 2 godine ni prijeboja s gubicima). Ovo je **procjena** —
+   način prijave provjeri na porezna-uprava.gov.hr.
+
+### Pokrivenost i povijest uploadova
+
+`CoverageService` spaja razdoblja svih uploadova po brokeru (susjedni dani se
+nastavljaju) i prikazuje praznine. Kad FIFO nađe prodaju bez kupnje, upozorenje
+kaže i gdje je vjerojatno rupa („uploadaj export prije 1. 1. 2025.“ ili „nedostaje
+razdoblje od … do …“). Transakcije uvezene prije uvođenja evidencije (migracija
+V6) vode se kao jedan „legacy“ upload po brokeru.
+
+`DELETE /api/reports/uploads/{id}` poništava jedan upload: briše samo transakcije
+koje nisu i u nekom drugom uploadu (ručni unosi se ne diraju). UI prije potvrde
+kaže koliko će se transakcija obrisati.
+
+### Otvorene pozicije i simulator prodaje
+
+`PortfolioService` za svaku otvorenu poziciju daje količinu, nabavnu vrijednost,
+lotove s datumom od kojeg je svaki neoporeziv (kupnja + 2 godine + 1 dan),
+koliko je komada već sada neoporezivo i „zadnju poznatu cijenu“ (iz tvoje
+zadnje kupnje/prodaje — nije tržišna). Usporedba s brokerom je ujedno provjera
+jesu li učitane sve transakcije.
+
+`POST /api/reports/simulate` (`{broker, instrument, quantity, pricePerUnitEur, date?}`)
+dodaje zamišljenu prodaju na kraj povijesti, pusti FIFO i porez s njom i bez nje
+i vrati razliku poreza za tu godinu (uzima u obzir dobitke/gubitke koje već
+imaš u toj godini), raspodjelu po lotovima i datum od kojeg bi ista prodaja bila
+potpuno neoporeziva. Ništa se ne sprema.
+
+### Ručni unos splita
+
+`POST /api/reports/splits` (`{broker, isin?, ticker?, date, newShares, oldShares}`).
+Backend provjerava da postoji kupnja tog papira kod tog brokera prije datuma
+splita i preuzima ISIN/ticker točno kako su spremljeni (inače split ne bi
+pogodio isti FIFO ključ). Retci splita u karanteni (Trading212 „Stock split“,
+Revolut „STOCK SPLIT“) u UI-ju imaju gumb „Unesi split“ koji popuni formu.
+Split se briše kao i svaki ručni unos (✕ u popisu transakcija).
 
 ## Export JOPPD pripreme (Excel / PDF)
 
@@ -213,7 +276,7 @@ downloadable datoteku s istim sažetkom kao `/summary`, nad cijelom spremljenom
 poviješću — dugmad "⬇ Excel" / "⬇ PDF" u sekciji "Priprema za JOPPD" u UI-ju.
 
 - **Excel** (`JoppdXlsxExportService`, Apache POI) — jedan list po godini,
-  tablica transakcija + ukupna osnovica/porez. Namjerno koristi FIKSNE
+  tablica transakcija + ukupna osnovica/porez, i list „Dividende i kamate“. Namjerno koristi FIKSNE
   širine stupaca umjesto `autoSizeColumn()`, jer potonji koristi AWT za
   mjerenje fonta što može pući na minimalnim JRE runtime okruženjima bez
   fontconfig-a (npr. naš `eclipse-temurin:*-jre-alpine` Dockerfile).
@@ -222,11 +285,7 @@ poviješću — dugmad "⬇ Excel" / "⬇ PDF" u sekciji "Priprema za JOPPD" u U
   **ugrađeni Liberation Sans font** (`resources/fonts/`, SIL OFL licenca)
   umjesto PDFBox-ovih standardnih Base14 fontova, jer Base14 (Helvetica i
   sl.) NE podržava hrvatske dijakritike (č, ć, đ, š, ž) i bacio bi grešku.
-
-Oba servisa su pažljivo pregledana (usklađenost API poziva, matematika širina
-stupaca/margina provjerena), ali **nisu izvršena kroz stvarni Maven build**
-u ovom razvojnom okruženju (nema pristupa Maven Central repozitoriju) —
-prvi `mvn clean install` + stvarni download PDF-a/Excela je pravi test.
+  Nakon stranica po godini slijedi stranica „Dividende i kamate“ za svaku godinu.
 
 ## CORS
 
@@ -282,6 +341,18 @@ već šalje pretvorene).
   za e-Poreznu (za to je potreban FINA certifikat i ovlaštenje).
 - Nema autentikacije/multi-user podrške — baza trenutno pretpostavlja
   jednog korisnika (sve transakcije u jednoj tablici, bez `user_id`).
+- Porez na dividende i kamate je procjena (12%, strani porez uračunat najviše do
+  hrvatskog). Revolut povijest transakcija nema podatak o porezu po odbitku — tada
+  se primljeni iznos uzima kao bruto i to se navodi u napomeni. Trading212 2025
+  export nema stupac poreza po odbitku.
+- Splitovi i ostale korporativne akcije (spin-off, merger) se ne čitaju iz exporta
+  automatski — split se unosi ručno, ostalo kao ručna kupnja/prodaja.
+- „Zadnja poznata cijena“ u otvorenim pozicijama je iz tvoje zadnje transakcije,
+  ne tržišna — za simulator upiši stvarnu cijenu.
+- Prepoznavanje preklapanja Revolut formata je heuristika (ista prodaja/dividenda
+  istog tickera ±1 dan) — dvije stvarno različite prodaje istog papira u dva
+  formata unutar jednog dana bile bi odbijene; tada uploadaj export za razdoblje
+  koje se ne preklapa.
 - Karantena (vidi ispod) je EFEMERNA - postoji samo u odgovoru neposredno
   nakon uploada, ne perzistira se u bazi. Ako zatvoriš stranicu prije nego
   je pregledaš, izgubljena je (transakcije koje SU uspješno parsirane ostaju
@@ -293,7 +364,7 @@ Umjesto da parseri tiho preskaču retke koje ne razumiju, svaki od njih
 (`Trading212CsvParser`, `RevolutCsvParser`, `IbkrCsvParser`,
 `Trading212PdfParser`) sad razlikuje dvije vrste "preskočenih" redaka:
 
-- **Namjerno filtrirani** (Deposit/Withdrawal/Interest kod Trading212,
+- **Namjerno filtrirani** (Deposit/Withdrawal/kartična plaćanja/cashback kod Trading212,
   opcije/futures kod IBKR-a) — legitimno nisu transakcije koje nas zanimaju,
   ne prikazuju se nigdje.
 - **Karantena** — redak IZGLEDA kao transakcija (ima datum, ima "Kupi"/
@@ -335,6 +406,21 @@ kontejner - nema potrebe za dodatnim alatima. `backups/` je u `.gitignore`
   parsiranje dividende sa simbolom valute u iznosu ("€0.01"), karantena.
 - `IbkrCsvParserTest` — STK kupnja, određivanje smjera iz predznaka
   količine, preskakanje opcija, jasna greška kad nedostaje obavezno polje.
+
+`backend/src/test/java/.../service/PortfolioAndSimulationTest.java` pokriva
+split u FIFO-u (i obrnuti), otvorene pozicije s datumima oslobođenja, da
+pred-upareni Revolut lotovi nisu otvorene pozicije, i simulator (prijeboj s
+gubicima iste godine, neoporeziva prodaja nakon 2 godine, odbijanje prevelike
+količine/prošlog datuma, papir bez ISIN-a).
+
+`backend/src/test/java/.../service/CapitalIncomeAndUploadsTest.java` pokriva
+porez na dividende (strani porez veći/manji od 12%, nepoznat), kamate, razdvajanje
+po godinama, spajanje razdoblja i praznine u pokrivenosti, poruke o rupi u
+povijesti, prepoznavanje preklapanja Revolut formata i razdoblje uploada iz
+imena datoteke.
+
+Parser testovi pokrivaju i kamate (EUR i GBP), porez po odbitku (i konverziju),
+razdoblje datoteke te podatke za ručni unos splita iz karantene.
 
 `backend/src/test/java/.../service/HnbExchangeRateServiceTest.java` pokriva
 samo keš-scenarije (keš-hit, EUR shortcut) — stvarni HTTP poziv prema HNB-u

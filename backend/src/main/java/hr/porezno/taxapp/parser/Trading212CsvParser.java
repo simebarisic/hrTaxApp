@@ -35,6 +35,10 @@ import java.util.Set;
  *
  * Parser namjerno cita kolone po IMENU (ne po poziciji) i tolerira da neke
  * kolone nedostaju, kako bi bio otporniji na manje razlike izmedu verzija.
+ *
+ * Uz kupnje/prodaje cita i dohodak od kapitala: dividende ("Total" je neto,
+ * porez po odbitku iz stupca "Withholding tax") i kamate ("Interest on cash").
+ * Uplate, isplate, kartica, cashback i konverzije valute se preskacu.
  */
 @Component
 public class Trading212CsvParser implements StatementParser {
@@ -69,6 +73,7 @@ public class Trading212CsvParser implements StatementParser {
     @Override
     public ParseResult parse(InputStream inputStream) throws IOException {
         ParseResult result = new ParseResult();
+        result.setSourceFormat("TRADING212_CSV");
 
         try (var reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8);
              CSVParser csvParser = CSVFormat.DEFAULT.builder()
@@ -95,16 +100,24 @@ public class Trading212CsvParser implements StatementParser {
             return;
         }
 
+        // Datum se cita za SVAKI redak (i uplate/isplate) - raspon datuma je razdoblje koje export pokriva.
+        LocalDateTime dateTime = parseDateTime(firstNonNull(get(record, "Time"), get(record, "Time (UTC)")));
+        if (dateTime != null) {
+            result.observeDate(dateTime.toLocalDate());
+        }
+
         TransactionType type = resolveType(action);
-        // Deposit/withdrawal/interest/tax i sl. redovi nisu relevantni za FIFO obracun -
-        // ovo je NAMJERNO filtriranje (ocekivano), ne kvaliteta-podataka problem, pa se
+        // Deposit/withdrawal/kartica/cashback i sl. redovi nisu ni transakcije papira ni dohodak od
+        // kapitala - ovo je NAMJERNO filtriranje (ocekivano), ne kvaliteta-podataka problem, pa se
         // ne stavlja u karantenu.
         if (type == TransactionType.OTHER) {
             String normalized = action.trim().toLowerCase();
             if (POSITION_CHANGING_KEYWORDS.stream().anyMatch(normalized::contains)) {
-                result.addSkipped(rowIndex, rawContent(record), "Korporativna akcija '" + action.trim()
+                result.addSkippedCorporateAction(rowIndex, rawContent(record), "Korporativna akcija '" + action.trim()
                         + "' mijenja poziciju (kolicinu/nabavnu cijenu) ali parser je ne podrzava - provjeri FIFO za "
-                        + "taj vrijednosni papir i po potrebi unesi rucno.");
+                        + "taj vrijednosni papir i unesi split rucno (gumb \"Unesi split\").",
+                        new ParseResult.CorporateActionHint(get(record, "ISIN"), get(record, "Ticker"), get(record, "Name"),
+                                dateTime == null ? null : dateTime.toLocalDate()));
             }
             return;
         }
@@ -124,14 +137,14 @@ public class Trading212CsvParser implements StatementParser {
         BigDecimal fees = sumFees(record);
         BigDecimal totalOriginal = parseDecimal(get(record, "Total"));
 
-        LocalDateTime dateTime = parseDateTime(firstNonNull(get(record, "Time"), get(record, "Time (UTC)")));
         if (dateTime == null) {
             // Bez datuma se transakcija ne moze pouzdano ukljuciti u FIFO obracun
             // (sortiranje/usporedba datuma bi pukla) - red ide u karantenu.
             result.addSkipped(rowIndex, rawContent(record), "Ne mogu parsirati datum/vrijeme (stupac 'Time' ili 'Time (UTC)').");
             return;
         }
-        if (quantity == null) {
+        // Kamata nema kolicinu (nije vezana uz papir); kupnja/prodaja/dividenda je moraju imati.
+        if (quantity == null && type != TransactionType.INTEREST) {
             result.addSkipped(rowIndex, rawContent(record), "Nedostaje ili je nevaljana kolicina ('No. of shares').");
             return;
         }
@@ -143,13 +156,13 @@ public class Trading212CsvParser implements StatementParser {
         // "Total" je u valuti stupca "Currency (Total)" (valuta racuna). Ako to nije EUR (npr. GBP/USD racun),
         // konvertiramo po HNB tecaju na dan transakcije - inace bi se iznos krivo tretirao kao EUR.
         String totalCurrency = firstNonNull(get(record, "Currency (Total)"), "EUR").toUpperCase();
+        LocalDate taxDate = dateTime.toLocalDate();
         BigDecimal totalEur;
         BigDecimal feesEur;
         if ("EUR".equals(totalCurrency)) {
             totalEur = totalOriginal.setScale(4, RoundingMode.HALF_UP);
             feesEur = fees.setScale(4, RoundingMode.HALF_UP);
         } else {
-            LocalDate taxDate = dateTime.toLocalDate();
             BigDecimal rate = exchangeRateService.getRate(totalCurrency, taxDate);
             if (rate == null || rate.signum() <= 0) {
                 // Sentinel ZERO: ReportController takve transakcije ne sprema nego salje u karantenu.
@@ -161,6 +174,20 @@ public class Trading212CsvParser implements StatementParser {
                 feesEur = fees.divide(rate, 4, RoundingMode.HALF_UP);
                 exchangeRate = rate;
                 currency = totalCurrency;
+            }
+        }
+        if (type == TransactionType.INTEREST) {
+            currency = totalCurrency;
+        }
+
+        // Dividenda: "Total" je NETO (nakon poreza po odbitku), porez je u stupcu "Withholding tax".
+        BigDecimal withholdingEur = null;
+        if (type == TransactionType.DIVIDEND) {
+            withholdingEur = withholdingTaxEur(record, taxDate);
+            if (withholdingEur != null && withholdingEur.signum() < 0) {
+                // HNB konverzija poreza po odbitku nije uspjela - isti sentinel kao za iznos.
+                exchangeRate = BigDecimal.ZERO;
+                withholdingEur = null;
             }
         }
 
@@ -182,14 +209,32 @@ public class Trading212CsvParser implements StatementParser {
                 .type(type)
                 .isin(isin)
                 .ticker(ticker)
-                .name(name)
+                .name(type == TransactionType.INTEREST ? action.trim() : name)
                 .quantity(quantity)
                 .pricePerShare(pricePerShare)
                 .currency(currency)
                 .exchangeRateToEur(exchangeRate)
                 .feesEur(feesEur)
                 .totalEur(totalEur)
+                .withholdingTaxEur(withholdingEur)
                 .build());
+    }
+
+    /**
+     * Porez po odbitku na dividendu u EUR (apsolutna vrijednost). null ako stupac ne postoji ili je prazan
+     * (stariji exporti), -1 kao signal da HNB konverzija nije uspjela.
+     */
+    private BigDecimal withholdingTaxEur(CSVRecord record, LocalDate date) {
+        BigDecimal amount = parseDecimal(get(record, "Withholding tax"));
+        if (amount == null) return null;
+        amount = amount.abs();
+        String cur = firstNonNull(get(record, "Currency (Withholding tax)"), get(record, "Currency (Total)"), "EUR").toUpperCase();
+        if ("EUR".equals(cur) || amount.signum() == 0) {
+            return amount.setScale(4, RoundingMode.HALF_UP);
+        }
+        BigDecimal rate = exchangeRateService.getRate(cur, date);
+        if (rate == null || rate.signum() <= 0) return BigDecimal.ONE.negate();
+        return amount.divide(rate, 4, RoundingMode.HALF_UP);
     }
 
     private String rawContent(CSVRecord record) {
@@ -202,6 +247,10 @@ public class Trading212CsvParser implements StatementParser {
         if (SELL_ACTIONS.contains(normalized)) return TransactionType.SELL;
         if (DIVIDEND_ACTIONS.contains(normalized) || normalized.startsWith("dividend")) {
             return TransactionType.DIVIDEND;
+        }
+        // "Interest on cash", "Lending interest" - kamata je dohodak od kapitala (vidi CapitalIncomeService).
+        if (normalized.contains("interest")) {
+            return TransactionType.INTEREST;
         }
         return TransactionType.OTHER;
     }

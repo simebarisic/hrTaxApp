@@ -219,4 +219,55 @@ class RevolutCsvParserTest {
         assertEquals(2, txs.size());
         assertNotEquals(txs.get(0).getExternalId(), txs.get(1).getExternalId());
     }
+
+    @Test
+    void taxReportDividendaCuvaPorezPoOdbitku() throws IOException {
+        String csv = """
+                Other income & fees
+                Date,Symbol,Security name,ISIN,Country,Gross amount,Withholding tax,Net Amount,Currency
+                2026-03-27,ORCL,Oracle dividend,US68389X1054,US,0.50,€0.15,€0.35,EUR
+                2026-03-27,GRMN,Garmin dividend,CH0114405324,CH,0.01,$0,€0.01,EUR
+                """;
+
+        ParseResult result = parse(csv);
+
+        assertEquals(RevolutCsvParser.SOURCE_TAX_REPORT, result.getSourceFormat());
+        assertEquals(0, new BigDecimal("0.15").compareTo(result.getTransactions().get(0).getWithholdingTaxEur()));
+        assertEquals(0, BigDecimal.ZERO.compareTo(result.getTransactions().get(1).getWithholdingTaxEur()));
+        assertEquals(java.time.LocalDate.of(2026, 3, 27), result.getPeriodFrom());
+    }
+
+    @Test
+    void taxReportPorezPoOdbitkuUDolarimaSeKonvertira() throws IOException {
+        String csv = """
+                Other income & fees
+                Date,Symbol,Security name,ISIN,Country,Gross amount,Withholding tax,Net Amount,Currency
+                2026-03-27,ORCL,Oracle dividend,US68389X1054,US,0.50,$0.116,€0.35,EUR
+                """;
+
+        Transaction tx = parseWithUsdRate(csv).getTransactions().get(0);
+
+        assertEquals(0, new BigDecimal("0.1000").compareTo(tx.getWithholdingTaxEur()));
+    }
+
+    @Test
+    void povijestBiljeziRazdobljeIFormatISplitNosiPodatkeZaRucniUnos() throws IOException {
+        String csv = """
+                Date,Ticker,Type,Quantity,Price per share,Total Amount,Currency,FX Rate
+                2026-01-05T09:00:00Z,,CASH TOP-UP,,,EUR 100,EUR,1.0
+                2026-03-23T13:32:31.009Z,NVDA,STOCK SPLIT,9,,EUR 0,EUR,1.0
+                2026-04-06T09:05:08Z,,CASH WITHDRAWAL,,,EUR -6.86,EUR,1.0
+                """;
+
+        ParseResult result = parse(csv);
+
+        assertEquals(RevolutCsvParser.SOURCE_HISTORY, result.getSourceFormat());
+        assertEquals(java.time.LocalDate.of(2026, 1, 5), result.getPeriodFrom());
+        assertEquals(java.time.LocalDate.of(2026, 4, 6), result.getPeriodTo());
+        assertEquals(1, result.getSkippedRows().size());
+        ParseResult.CorporateActionHint hint = result.getSkippedRows().get(0).corporateAction();
+        assertNotNull(hint);
+        assertEquals("NVDA", hint.ticker());
+        assertEquals(java.time.LocalDate.of(2026, 3, 23), hint.date());
+    }
 }

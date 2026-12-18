@@ -99,15 +99,21 @@ public class RevolutCsvParser implements StatementParser {
 
     static final ZoneId ZAGREB = ZoneId.of("Europe/Zagreb");
 
+    /** Oznake formata (ParseResult.sourceFormat) - koristi ih i RevolutOverlapDetector. */
+    public static final String SOURCE_HISTORY = "REVOLUT_HISTORY";
+    public static final String SOURCE_TAX_REPORT = "REVOLUT_TAX_REPORT";
+
     @Override
     public ParseResult parse(InputStream inputStream) throws IOException {
         ParseResult result = new ParseResult();
 
         List<String> lines = readLines(inputStream);
         if (isTransactionHistory(lines)) {
+            result.setSourceFormat(SOURCE_HISTORY);
             parseTransactionHistory(lines, result);
             return result;
         }
+        result.setSourceFormat(SOURCE_TAX_REPORT);
 
         List<List<String>> blocks = splitIntoBlocks(lines);
 
@@ -192,6 +198,11 @@ public class RevolutCsvParser implements StatementParser {
             String rawType = get(record, "Type");
             String ticker = get(record, "Ticker");
             String typeUpper = rawType == null ? "" : rawType.toUpperCase(Locale.ROOT);
+            // Datum svakog retka (i uplata/isplata) odreduje razdoblje koje export pokriva.
+            LocalDateTime rowDateTime = parseDateTime(get(record, "Date"));
+            if (rowDateTime != null) {
+                result.observeDate(rowDateTime.toLocalDate());
+            }
 
             TransactionType type;
             if (typeUpper.startsWith("BUY")) {
@@ -203,9 +214,15 @@ public class RevolutCsvParser implements StatementParser {
             } else {
                 // Bez tickera: uplate/isplate novca, naknade i sl. - nisu transakcije vrijednosnog papira,
                 // namjerno se preskacu. S tickerom: nesto se dogodilo s papirom sto parser ne razumije.
-                if (ticker != null) {
+                if (ticker != null && typeUpper.contains("SPLIT")) {
+                    result.addSkippedCorporateAction(rowIndex, rawContent(record), "Revolut tip '" + rawType + "' za " + ticker
+                            + " je split - parser ga ne obraduje automatski. Unesi omjer rucno (gumb \"Unesi split\"), "
+                            + "inace FIFO za taj papir nije tocan.",
+                            new ParseResult.CorporateActionHint(null, ticker, null,
+                                    rowDateTime == null ? null : rowDateTime.toLocalDate()));
+                } else if (ticker != null) {
                     result.addSkipped(rowIndex, rawContent(record), "Revolut tip '" + (rawType == null ? "" : rawType)
-                            + "' za " + ticker + " nije podrzan (npr. split, transfer ili korekcija poreza na dividendu) - "
+                            + "' za " + ticker + " nije podrzan (npr. transfer ili korekcija poreza na dividendu) - "
                             + "provjeri FIFO i dividende za taj papir i po potrebi unesi rucno.");
                 }
                 continue;
@@ -290,6 +307,7 @@ public class RevolutCsvParser implements StatementParser {
                 continue;
             }
 
+            result.observeDate(sold);
             String lotGroupKey = "REV-LOT:" + firstNonNull(isin, ticker) + ":" + acquired + ":" + sold + ":" + quantity;
 
             ConversionResult buyConv = convert(costBasis, currency, acquired);
@@ -357,7 +375,14 @@ public class RevolutCsvParser implements StatementParser {
                 continue;
             }
 
+            result.observeDate(date);
             ConversionResult conv = convert(netAmount, currency, date);
+            BigDecimal withholdingEur = withholdingEur(get(record, "Withholding tax"), currency, date);
+            if (withholdingEur != null && withholdingEur.signum() < 0) {
+                // HNB konverzija poreza po odbitku nije uspjela - cijeli redak ide u karantenu (sentinel ZERO).
+                conv = new ConversionResult(conv.amountEur(), BigDecimal.ZERO);
+                withholdingEur = null;
+            }
             String baseId = "REVOLUT:DIV:" + date + ":" + firstNonNull(isin, ticker) + ":" + netAmount;
             int occurrence = occurrences.merge(baseId, 1, Integer::sum);
             String externalId = occurrence == 1 ? baseId : baseId + "#" + occurrence;
@@ -375,6 +400,7 @@ public class RevolutCsvParser implements StatementParser {
                     .exchangeRateToEur(conv.rateUsed())
                     .feesEur(BigDecimal.ZERO)
                     .totalEur(conv.amountEur())
+                    .withholdingTaxEur(withholdingEur)
                     .build());
 
             rowIndex++;
@@ -404,6 +430,24 @@ public class RevolutCsvParser implements StatementParser {
     }
 
     private record ConversionResult(BigDecimal amountEur, BigDecimal rateUsed) {}
+
+    /**
+     * Porez po odbitku iz Tax Reporta ("$0", "€0.15", "0.15") u EUR, apsolutno. Valuta se cita iz simbola
+     * ($ USD, € EUR, £ GBP), inace iz stupca Currency. null ako polje ne postoji, -1 ako konverzija ne uspije.
+     */
+    private BigDecimal withholdingEur(String raw, String defaultCurrency, LocalDate date) {
+        BigDecimal amount = parseMoneyWithSymbol(raw);
+        if (amount == null) return null;
+        amount = amount.abs();
+        String cur = defaultCurrency;
+        if (raw.contains("$")) cur = "USD";
+        else if (raw.contains("€")) cur = "EUR";
+        else if (raw.contains("£")) cur = "GBP";
+        if (amount.signum() == 0) return BigDecimal.ZERO.setScale(4, RoundingMode.HALF_UP);
+        ConversionResult conv = convert(amount, cur, date);
+        if (conv.rateUsed().signum() == 0) return BigDecimal.ONE.negate();
+        return conv.amountEur().setScale(4, RoundingMode.HALF_UP);
+    }
 
     private String rawContent(CSVRecord record) {
         return String.join(", ", record);
