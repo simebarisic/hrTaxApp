@@ -27,15 +27,10 @@ import java.util.Optional;
  * USD) - za razliku od Trading212 koji svoje iznose vec salje pretvorene u
  * EUR (tamo ovaj servis nije potreban).
  *
- * NAPOMENA O TESTIRANJU: HNB API poziv NIJE mogao biti testiran uzivo iz
- * razvojnog okruzenja u kojem je ovaj kod pisan (bez pristupa vanjskoj mrezi
- * prema api.hnb.hr) - parametri upita (valuta, datum-primjene-od/do) su
- * bazirani na dokumentiranom v2 API-ju uz pretpostavku da v3 zadrzava ista
- * imena parametara. Kod je NAMJERNO obrambeno napisan (filtrira rezultate na
- * klijentskoj strani po valuti i datumu, neovisno o tome je li server
- * ispravno primijenio upitne parametre) da bi bio otporniji na eventualne
- * razlike - ali prvi stvarni poziv u produkciji (npr. upload Revolut/IBKR
- * exporta s USD transakcijama) je pravi test.
+ * NAPOMENA O API-ju (provjereno uzivo 2026-12-18): raspon
+ * datum-primjene-od/do radi samo BEZ parametra "valuta" - uz njega v3 vraca
+ * najnoviju tecajnicu bez obzira na raspon. Zato se valuta ne salje nego se
+ * rezultati filtriraju na klijentskoj strani po valuti i datumu.
  */
 @Service
 public class HnbExchangeRateService {
@@ -98,8 +93,11 @@ public class HnbExchangeRateService {
 
     private BigDecimal fetchFromHnb(String currencyCode, LocalDate date) {
         LocalDate from = date.minusDays(LOOKBACK_DAYS);
-        String url = "https://api.hnb.hr/tecajn-eur/v3?valuta=" + currencyCode
-                + "&datum-primjene-od=" + from.format(ISO)
+        // BEZ "valuta": v3 uz "valuta" tiho ignorira raspon i vraca samo najnoviju tecajnicu (provjereno
+        // 2026-12-18 - za 2026-03-23 je vratio tecaj primjene 2026-12-21, koji filtar ispod ispravno odbaci,
+        // pa konverzija nikad nije uspjela). Bez "valuta" raspon radi (sve valute x ~11 dana, ~150 redaka),
+        // a valutu filtriramo ovdje na klijentu.
+        String url = "https://api.hnb.hr/tecajn-eur/v3?datum-primjene-od=" + from.format(ISO)
                 + "&datum-primjene-do=" + date.format(ISO);
 
         try {

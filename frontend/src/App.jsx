@@ -5,7 +5,7 @@ const DATE = new Intl.DateTimeFormat('hr-HR', { day: '2-digit', month: '2-digit'
 
 const BROKERS = [
   { value: 'TRADING212', label: 'Trading212', accept: '.csv,.pdf', hint: 'CSV (Menu → History → Export) ili PDF izvod aktivnosti (eksperimentalno).' },
-  { value: 'REVOLUT', label: 'Revolut', accept: '.csv', hint: 'CSV export iz Trading → Statements → Tax Report.' },
+  { value: 'REVOLUT', label: 'Revolut', accept: '.csv', hint: 'CSV: Trading → Statements → Tax Report, ili povijest transakcija (Account statement) od prve kupnje.' },
   { value: 'STRIKE', label: 'Strike (Bitcoin)', accept: '.csv', hint: 'CSV export transakcija iz Strikea. Prijenosi na/s cold walleta NISU porezni događaj i preskaču se. Ako nešto ne prođe, vidi Karantenu ili koristi ručni unos ispod.' },
   { value: 'IBKR', label: 'Interactive Brokers', accept: '.csv', hint: 'CSV iz Flex Query (Reports → Flex Queries → Trades). Neverificirano na stvarnim podacima.' },
 ]

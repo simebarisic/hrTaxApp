@@ -18,8 +18,18 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Parsira Revolut "Tax Report" CSV export (Trading -> Statements -> Tax Report).
@@ -55,6 +65,28 @@ import java.util.List;
  * export) - ako puni godisnji export ima dodatne sekcije (npr. "Income from
  * Interest", "Custody fee" i sl.), nepoznate sekcije se trenutno TIHO
  * PRESKACU (ne bacaju gresku) dok se ne vide njihovi stvarni nazivi/kolone.
+ *
+ * DRUGI FORMAT - povijest transakcija (Account statement / transakcije s
+ * racuna): jedna tablica bez sekcija, prepoznaje se po zaglavlju:
+ *
+ *   Date,Ticker,Type,Quantity,Price per share,Total Amount,Currency,FX Rate
+ *   2026-03-23T13:32:31.009Z,GRMN,SELL - MARKET,0.0287953,USD 237.19,USD 6.82,USD,1.1616
+ *   2026-03-27T18:13:46.636523Z,GRMN,DIVIDEND,,,USD 0.02,USD,1.1534
+ *   2026-04-06T09:05:08.072933Z,,CASH WITHDRAWAL,,,USD -6.86,USD,1.1587
+ *
+ * Ovdje su BUY i SELL sirovi (kao kod Trading212), pa ih FIFO upari sam - zato
+ * za tocan obracun treba export CIJELE povijesti (od prve kupnje), ne samo
+ * godine prodaje; inace prodaja nema kupnju i zavrsi kao "Shortfall" upozorenje.
+ * Export nema ISIN, pa se FIFO grupira po tickeru. "FX Rate" je Revolutov tecaj
+ * i ne koristi se - iznos se pretvara po HNB srednjem tecaju na dan transakcije
+ * (po zagrebackom vremenu), isto kao kod ostalih brokera. "Total Amount" se
+ * uzima kao neto iznos (s naknadom), a DIVIDEND kao neto dividenda.
+ * Redci bez tickera (CASH TOP-UP, CASH WITHDRAWAL, CUSTODY FEE...) namjerno se
+ * preskacu; nepoznati tipovi S tickerom (split, transfer, korekcija poreza...)
+ * idu u karantenu jer mogu mijenjati poziciju ili iznos.
+ *
+ * Isti period NE uploadati u oba formata: Tax Report lotovi i sirove BUY/SELL
+ * transakcije imaju razlicite externalId-eve, pa bi se ista prodaja brojala dvaput.
  */
 @Component
 public class RevolutCsvParser implements StatementParser {
@@ -65,11 +97,19 @@ public class RevolutCsvParser implements StatementParser {
         this.exchangeRateService = exchangeRateService;
     }
 
+    static final ZoneId ZAGREB = ZoneId.of("Europe/Zagreb");
+
     @Override
     public ParseResult parse(InputStream inputStream) throws IOException {
         ParseResult result = new ParseResult();
 
-        List<List<String>> blocks = splitIntoBlocks(inputStream);
+        List<String> lines = readLines(inputStream);
+        if (isTransactionHistory(lines)) {
+            parseTransactionHistory(lines, result);
+            return result;
+        }
+
+        List<List<String>> blocks = splitIntoBlocks(lines);
 
         int rowIndex = 1;
         for (List<String> block : blocks) {
@@ -95,28 +135,140 @@ public class RevolutCsvParser implements StatementParser {
         return result;
     }
 
+    /** Cita sve retke; skida UTF-8 BOM s prvog retka (inace bi prvi stupac bio "\uFEFFDate"). */
+    private List<String> readLines(InputStream inputStream) throws IOException {
+        List<String> lines = new ArrayList<>();
+        // Bez try-with-resources: parser ne smije zatvoriti predani InputStream (vidi StatementParser).
+        BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
+        String line;
+        while ((line = reader.readLine()) != null) {
+            if (lines.isEmpty() && line.startsWith("\uFEFF")) {
+                line = line.substring(1);
+            }
+            lines.add(line);
+        }
+        return lines;
+    }
+
+    /** Povijest transakcija ima jedno zaglavlje s Ticker, Type i Total Amount (Tax Report pocinje naslovom sekcije). */
+    private boolean isTransactionHistory(List<String> lines) {
+        String header = lines.stream().filter(l -> !l.isBlank()).findFirst().orElse("");
+        Set<String> columns = new HashSet<>();
+        for (String col : header.split(",")) {
+            columns.add(col.trim().replace("\"", "").toLowerCase(Locale.ROOT));
+        }
+        return columns.containsAll(List.of("date", "ticker", "type", "total amount"));
+    }
+
     /** Datoteku dijeli na blokove odvojene praznim retkom; svaki blok pocinje naslovom sekcije. */
-    private List<List<String>> splitIntoBlocks(InputStream inputStream) throws IOException {
+    private List<List<String>> splitIntoBlocks(List<String> lines) {
         List<List<String>> blocks = new ArrayList<>();
         List<String> current = new ArrayList<>();
 
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) {
-                    if (!current.isEmpty()) {
-                        blocks.add(current);
-                        current = new ArrayList<>();
-                    }
-                } else {
-                    current.add(line);
+        for (String line : lines) {
+            if (line.isBlank()) {
+                if (!current.isEmpty()) {
+                    blocks.add(current);
+                    current = new ArrayList<>();
                 }
+            } else {
+                current.add(line);
             }
         }
         if (!current.isEmpty()) {
             blocks.add(current);
         }
         return blocks;
+    }
+
+    private void parseTransactionHistory(List<String> lines, ParseResult result) throws IOException {
+        List<String> nonBlank = lines.stream().filter(l -> !l.isBlank()).toList();
+        // Dvije identicne transakcije (isti trenutak, tip, ticker, kolicina, iznos) ne smiju se spojiti pri
+        // deduplikaciji - redni broj pojavljivanja je stabilan i pri ponovnom uploadu iste datoteke.
+        Map<String, Integer> occurrences = new HashMap<>();
+
+        for (CSVRecord record : parseCsvLines(nonBlank)) {
+            int rowIndex = (int) record.getRecordNumber();
+            String rawType = get(record, "Type");
+            String ticker = get(record, "Ticker");
+            String typeUpper = rawType == null ? "" : rawType.toUpperCase(Locale.ROOT);
+
+            TransactionType type;
+            if (typeUpper.startsWith("BUY")) {
+                type = TransactionType.BUY;
+            } else if (typeUpper.startsWith("SELL")) {
+                type = TransactionType.SELL;
+            } else if (typeUpper.equals("DIVIDEND")) {
+                type = TransactionType.DIVIDEND;
+            } else {
+                // Bez tickera: uplate/isplate novca, naknade i sl. - nisu transakcije vrijednosnog papira,
+                // namjerno se preskacu. S tickerom: nesto se dogodilo s papirom sto parser ne razumije.
+                if (ticker != null) {
+                    result.addSkipped(rowIndex, rawContent(record), "Revolut tip '" + (rawType == null ? "" : rawType)
+                            + "' za " + ticker + " nije podrzan (npr. split, transfer ili korekcija poreza na dividendu) - "
+                            + "provjeri FIFO i dividende za taj papir i po potrebi unesi rucno.");
+                }
+                continue;
+            }
+
+            String rawDate = get(record, "Date");
+            LocalDateTime dateTime = parseDateTime(rawDate);
+            String currency = firstNonNull(get(record, "Currency"), "EUR").toUpperCase(Locale.ROOT);
+            BigDecimal total = parseMoneyWithSymbol(get(record, "Total Amount"));
+            BigDecimal quantity = parseDecimal(get(record, "Quantity"));
+            BigDecimal pricePerShare = parseMoneyWithSymbol(get(record, "Price per share"));
+
+            if (dateTime == null || ticker == null || total == null) {
+                result.addSkipped(rowIndex, rawContent(record), "Nedostaje ili je nevaljan 'Date', 'Ticker' ili 'Total Amount'.");
+                continue;
+            }
+            if (type != TransactionType.DIVIDEND && (quantity == null || quantity.signum() == 0)) {
+                result.addSkipped(rowIndex, rawContent(record), "Nedostaje ili je nevaljana kolicina ('Quantity').");
+                continue;
+            }
+
+            BigDecimal amount = total.abs();
+            BigDecimal qty = quantity == null ? null : quantity.abs();
+            ConversionResult conv = convert(amount, currency, dateTime.toLocalDate());
+
+            String baseId = "REVOLUT:TX:" + rawDate + ":" + type + ":" + ticker + ":"
+                    + (qty == null ? "" : qty.toPlainString()) + ":" + amount.toPlainString();
+            int occurrence = occurrences.merge(baseId, 1, Integer::sum);
+            String externalId = occurrence == 1 ? baseId : baseId + "#" + occurrence;
+
+            result.addTransaction(Transaction.builder()
+                    .externalId(externalId)
+                    .broker(BrokerType.REVOLUT)
+                    .sourceRowIndex(rowIndex)
+                    .dateTime(dateTime)
+                    .type(type)
+                    .ticker(ticker)
+                    .quantity(qty)
+                    .pricePerShare(pricePerShare == null ? null : pricePerShare.abs())
+                    .currency(currency)
+                    .exchangeRateToEur(conv.rateUsed())
+                    .feesEur(BigDecimal.ZERO)
+                    .totalEur(conv.amountEur())
+                    .build());
+        }
+    }
+
+    /** "2026-03-23T13:32:31.009Z" (UTC) -> lokalno vrijeme u Zagrebu; datum odreduje HNB tecaj i porezno razdoblje. */
+    private LocalDateTime parseDateTime(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String t = raw.trim().replace(" ", "T");
+        try {
+            return OffsetDateTime.parse(t).atZoneSameInstant(ZAGREB).toLocalDateTime();
+        } catch (DateTimeParseException ignored) {
+            // nije s offsetom - probaj bez
+        }
+        try {
+            return LocalDateTime.parse(t).atOffset(ZoneOffset.UTC).atZoneSameInstant(ZAGREB).toLocalDateTime();
+        } catch (DateTimeParseException ignored) {
+            // nije ni datum s vremenom - probaj samo datum
+        }
+        LocalDate date = parseIsoDate(raw);
+        return date == null ? null : date.atStartOfDay();
     }
 
     private int parseIncomeFromSells(List<String> lines, ParseResult result, int rowIndex) throws IOException {

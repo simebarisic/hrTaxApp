@@ -46,8 +46,8 @@ public class ParserResolver {
             case REVOLUT -> {
                 if (isCsv) yield revolutCsvParser;
                 throw new IllegalArgumentException(
-                        "Za Revolut je trenutno podrzan samo CSV export (Trading/Crypto -> Statements -> "
-                                + "Profit and Loss Statement). PDF podrska za Revolut jos nije implementirana.");
+                        "Za Revolut je trenutno podrzan samo CSV export: Tax Report (Profit and Loss) ili "
+                                + "povijest transakcija (Account statement). PDF podrska za Revolut jos nije implementirana.");
             }
             case IBKR -> {
                 if (isCsv) yield ibkrCsvParser;
